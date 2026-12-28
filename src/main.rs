@@ -107,10 +107,8 @@ async fn fetch_single_stock(
     client: &reqwest::Client,
     ticker: &str,
 ) -> Result<StockData, Box<dyn Error + Send + Sync>> {
-    let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{}?interval=1d&range=2d",
-        ticker
-    );
+    let url =
+        format!("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1d&range=2d");
 
     let response = client
         .get(&url)
@@ -186,17 +184,14 @@ async fn fetch_stock_data(
 }
 
 fn format_price(price: Option<f64>, currency: &str) -> String {
-    match price {
-        Some(p) => format!("{:.2} {}", p, currency),
-        None => "N/A".to_string(),
-    }
+    price.map_or_else(|| "N/A".to_string(), |p| format!("{p:.2} {currency}"))
 }
 
 fn format_change(change: f64, percent: f64) -> String {
     let sign = if change >= 0.0 { "+" } else { "" };
-    let text = format!("{}{:.2} ({}{:.2}%)", sign, change, sign, percent);
+    let text = format!("{sign}{change:.2} ({sign}{percent:.2}%)");
     // Pad before applying color, since ANSI codes break width calculations
-    let padded = format!("{:>20}", text);
+    let padded = format!("{text:>20}");
     if change >= 0.0 {
         padded.green().to_string()
     } else {
@@ -372,6 +367,147 @@ fn print_no_tickers_json() {
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 
+fn print_results(json: bool, successful: &[StockData], failed: &[String]) {
+    if json {
+        let output = serde_json::json!({
+            "stocks": successful,
+            "errors": failed,
+        });
+        println!("{}", serde_json::to_string_pretty(&output).unwrap());
+    } else {
+        if !successful.is_empty() {
+            print_stock_table(successful);
+        }
+
+        if !failed.is_empty() {
+            eprintln!("Failed to fetch some tickers:");
+            for error in failed {
+                eprintln!("  - {error}");
+            }
+        }
+    }
+}
+
+fn collect_results(
+    tickers: &[String],
+    results: Vec<Result<StockData, Box<dyn Error + Send + Sync>>>,
+) -> (Vec<StockData>, Vec<String>) {
+    let mut successful: Vec<StockData> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for (ticker, result) in tickers.iter().zip(results) {
+        match result {
+            Ok(stock) => successful.push(stock),
+            Err(e) => failed.push(format!("{ticker}: {e}")),
+        }
+    }
+
+    (successful, failed)
+}
+
+async fn handle_watchlist_get(json: bool) {
+    let watchlist = load_watchlist().unwrap_or_else(|e| {
+        eprintln!("Failed to load watchlist: {e}");
+        std::process::exit(1);
+    });
+    if watchlist.symbols.is_empty() {
+        if json {
+            print_empty_watchlist_json("Watchlist is empty.");
+            std::process::exit(1);
+        }
+        println!("Watchlist is empty.");
+        return;
+    }
+
+    let tickers: Vec<String> = watchlist
+        .symbols
+        .into_iter()
+        .map(|entry| normalize_ticker(&entry))
+        .collect();
+    if tickers.is_empty() {
+        println!("Watchlist is empty.");
+        return;
+    }
+
+    let ticker_refs: Vec<&str> = tickers.iter().map(String::as_str).collect();
+    let results = fetch_stock_data(&ticker_refs).await;
+    let (successful, failed) = collect_results(&tickers, results);
+
+    print_results(json, &successful, &failed);
+
+    if successful.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+async fn handle_get(json: bool, tickers: String) {
+    if tickers.trim().is_empty() {
+        handle_watchlist_get(json).await;
+        return;
+    }
+
+    let tickers: Vec<String> = tickers
+        .split(',')
+        .map(normalize_ticker)
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if tickers.is_empty() {
+        if json {
+            print_no_tickers_json();
+            std::process::exit(1);
+        }
+        eprintln!("Error: No valid tickers provided");
+        std::process::exit(1);
+    }
+
+    let ticker_refs: Vec<&str> = tickers.iter().map(String::as_str).collect();
+    if !json {
+        println!("Fetching stock data for: {}", tickers.join(", "));
+    }
+
+    let results = fetch_stock_data(&ticker_refs).await;
+    let (successful, failed) = collect_results(&tickers, results);
+
+    print_results(json, &successful, &failed);
+
+    if successful.is_empty() {
+        std::process::exit(1);
+    }
+}
+
+fn handle_add(symbol: &str) {
+    match add_to_watchlist(symbol) {
+        Ok(added) => {
+            if added {
+                println!("Added {} to watchlist.", normalize_ticker(symbol));
+            } else {
+                println!("{} is already in your watchlist.", normalize_ticker(symbol));
+            }
+        }
+        Err(e) => {
+            eprintln!("Failed to update watchlist: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn handle_del(symbol: &str) {
+    match remove_from_watchlist(symbol) {
+        Ok(removed) => {
+            if removed {
+                println!("Removed {} from watchlist.", normalize_ticker(symbol));
+            } else {
+                println!("{} is not in your watchlist.", normalize_ticker(symbol));
+            }
+        }
+        Err(e) => {
+            eprintln!("Failed to update watchlist: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
@@ -387,152 +523,9 @@ async fn main() {
     });
 
     match command {
-        Commands::Get { tickers } => {
-            if tickers.trim().is_empty() {
-                let watchlist = load_watchlist().unwrap_or_else(|e| {
-                    eprintln!("Failed to load watchlist: {}", e);
-                    std::process::exit(1);
-                });
-                if watchlist.symbols.is_empty() {
-                    if args.json {
-                        print_empty_watchlist_json("Watchlist is empty.");
-                        std::process::exit(1);
-                    }
-                    println!("Watchlist is empty.");
-                    return;
-                }
-
-                let tickers: Vec<String> = watchlist
-                    .symbols
-                    .into_iter()
-                    .map(|entry| normalize_ticker(&entry))
-                    .collect();
-                if tickers.is_empty() {
-                    println!("Watchlist is empty.");
-                    return;
-                }
-
-                let ticker_refs: Vec<&str> = tickers.iter().map(|s: &String| s.as_str()).collect();
-                let results = fetch_stock_data(&ticker_refs).await;
-                let mut successful: Vec<StockData> = Vec::new();
-                let mut failed: Vec<String> = Vec::new();
-
-                for (i, result) in results.into_iter().enumerate() {
-                    match result {
-                        Ok(stock) => successful.push(stock),
-                        Err(e) => failed.push(format!("{}: {}", tickers[i], e)),
-                    }
-                }
-
-                if args.json {
-                    let output = serde_json::json!({
-                        "stocks": successful,
-                        "errors": failed,
-                    });
-                    println!("{}", serde_json::to_string_pretty(&output).unwrap());
-                } else {
-                    if !successful.is_empty() {
-                        print_stock_table(&successful);
-                    }
-
-                    if !failed.is_empty() {
-                        eprintln!("Failed to fetch some tickers:");
-                        for error in &failed {
-                            eprintln!("  - {}", error);
-                        }
-                    }
-                }
-
-                if successful.is_empty() {
-                    std::process::exit(1);
-                }
-                return;
-            }
-
-            let tickers: Vec<String> = tickers
-                .split(',')
-                .map(normalize_ticker)
-                .filter(|t| !t.is_empty())
-                .collect();
-
-            if tickers.is_empty() {
-                if args.json {
-                    print_no_tickers_json();
-                    std::process::exit(1);
-                }
-                eprintln!("Error: No valid tickers provided");
-                std::process::exit(1);
-            }
-
-            let ticker_refs: Vec<&str> = tickers.iter().map(|s| s.as_str()).collect();
-            if !args.json {
-                println!("Fetching stock data for: {}", tickers.join(", "));
-            }
-
-            let results = fetch_stock_data(&ticker_refs).await;
-
-            let mut successful: Vec<StockData> = Vec::new();
-            let mut failed: Vec<String> = Vec::new();
-
-            for (i, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(stock) => successful.push(stock),
-                    Err(e) => failed.push(format!("{}: {}", tickers[i], e)),
-                }
-            }
-
-            if args.json {
-                let output = serde_json::json!({
-                    "stocks": successful,
-                    "errors": failed,
-                });
-                println!("{}", serde_json::to_string_pretty(&output).unwrap());
-            } else {
-                if !successful.is_empty() {
-                    print_stock_table(&successful);
-                }
-
-                if !failed.is_empty() {
-                    eprintln!("Failed to fetch some tickers:");
-                    for error in &failed {
-                        eprintln!("  - {}", error);
-                    }
-                }
-            }
-
-            if successful.is_empty() {
-                std::process::exit(1);
-            }
-        }
-        Commands::Add { symbol } => match add_to_watchlist(&symbol) {
-            Ok(added) => {
-                if added {
-                    println!("Added {} to watchlist.", normalize_ticker(&symbol));
-                } else {
-                    println!(
-                        "{} is already in your watchlist.",
-                        normalize_ticker(&symbol)
-                    );
-                }
-            }
-            Err(e) => {
-                eprintln!("Failed to update watchlist: {}", e);
-                std::process::exit(1);
-            }
-        },
-        Commands::Del { symbol } => match remove_from_watchlist(&symbol) {
-            Ok(removed) => {
-                if removed {
-                    println!("Removed {} from watchlist.", normalize_ticker(&symbol));
-                } else {
-                    println!("{} is not in your watchlist.", normalize_ticker(&symbol));
-                }
-            }
-            Err(e) => {
-                eprintln!("Failed to update watchlist: {}", e);
-                std::process::exit(1);
-            }
-        },
+        Commands::Get { tickers } => handle_get(args.json, tickers).await,
+        Commands::Add { symbol } => handle_add(&symbol),
+        Commands::Del { symbol } => handle_del(&symbol),
     }
 }
 
@@ -599,7 +592,7 @@ mod tests {
     fn load_watchlist_with_missing_file_is_empty() {
         let _home = TempHome::new();
         let watchlist = load_watchlist().expect("load watchlist");
-        assert!(watchlist.symbols.is_empty());
+        assert_eq!(watchlist.symbols, Vec::<String>::new());
     }
 
     #[test]
@@ -621,7 +614,7 @@ mod tests {
         assert!(remove_from_watchlist("AvGo").expect("remove avgo"));
 
         let watchlist = load_watchlist().expect("load watchlist");
-        assert!(watchlist.symbols.is_empty());
+        assert_eq!(watchlist.symbols, Vec::<String>::new());
         assert!(!remove_from_watchlist("avgo").expect("remove missing avgo"));
     }
 }
