@@ -103,6 +103,12 @@ struct Watchlist {
     symbols: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum OutputFormat {
+    Json,
+    Table,
+}
+
 async fn fetch_single_stock(
     client: &reqwest::Client,
     ticker: &str,
@@ -271,6 +277,14 @@ fn remove_from_watchlist(symbol: &str) -> Result<bool, Box<dyn Error + Send + Sy
     Ok(true)
 }
 
+fn print_json<T: Serialize>(value: &T) {
+    if let Err(error) = serde_json::to_writer_pretty(std::io::stdout(), value) {
+        eprintln!("Failed to write JSON output: {error}");
+        std::process::exit(1);
+    }
+    println!();
+}
+
 fn print_mcp_description() {
     let mcp = serde_json::json!({
         "name": "stock-cli",
@@ -326,7 +340,7 @@ fn print_mcp_description() {
             "Prices are displayed in the stock's native currency"
         ]
     });
-    println!("{}", serde_json::to_string_pretty(&mcp).unwrap());
+    print_json(&mcp);
 }
 
 fn print_stock_table(stocks: &[StockData]) {
@@ -356,7 +370,7 @@ fn print_empty_watchlist_json(error_message: &str) {
         "stocks": Vec::<StockData>::new(),
         "errors": vec![error_message],
     });
-    println!("{}", serde_json::to_string_pretty(&output).unwrap());
+    print_json(&output);
 }
 
 fn print_no_tickers_json() {
@@ -364,25 +378,28 @@ fn print_no_tickers_json() {
         "stocks": Vec::<StockData>::new(),
         "errors": vec![String::from("No valid tickers provided")],
     });
-    println!("{}", serde_json::to_string_pretty(&output).unwrap());
+    print_json(&output);
 }
 
-fn print_results(json: bool, successful: &[StockData], failed: &[String]) {
-    if json {
-        let output = serde_json::json!({
-            "stocks": successful,
-            "errors": failed,
-        });
-        println!("{}", serde_json::to_string_pretty(&output).unwrap());
-    } else {
-        if !successful.is_empty() {
-            print_stock_table(successful);
+fn print_results(format: OutputFormat, successful: &[StockData], failed: &[String]) {
+    match format {
+        OutputFormat::Json => {
+            let output = serde_json::json!({
+                "stocks": successful,
+                "errors": failed,
+            });
+            print_json(&output);
         }
+        OutputFormat::Table => {
+            if !successful.is_empty() {
+                print_stock_table(successful);
+            }
 
-        if !failed.is_empty() {
-            eprintln!("Failed to fetch some tickers:");
-            for error in failed {
-                eprintln!("  - {error}");
+            if !failed.is_empty() {
+                eprintln!("Failed to fetch some tickers:");
+                for error in failed {
+                    eprintln!("  - {error}");
+                }
             }
         }
     }
@@ -405,13 +422,13 @@ fn collect_results(
     (successful, failed)
 }
 
-async fn handle_watchlist_get(json: bool) {
+async fn handle_watchlist_get(format: OutputFormat) {
     let watchlist = load_watchlist().unwrap_or_else(|e| {
         eprintln!("Failed to load watchlist: {e}");
         std::process::exit(1);
     });
     if watchlist.symbols.is_empty() {
-        if json {
+        if matches!(format, OutputFormat::Json) {
             print_empty_watchlist_json("Watchlist is empty.");
             std::process::exit(1);
         }
@@ -433,16 +450,16 @@ async fn handle_watchlist_get(json: bool) {
     let results = fetch_stock_data(&ticker_refs).await;
     let (successful, failed) = collect_results(&tickers, results);
 
-    print_results(json, &successful, &failed);
+    print_results(format, &successful, &failed);
 
     if successful.is_empty() {
         std::process::exit(1);
     }
 }
 
-async fn handle_get(json: bool, tickers: String) {
+async fn handle_get(format: OutputFormat, tickers: String) {
     if tickers.trim().is_empty() {
-        handle_watchlist_get(json).await;
+        handle_watchlist_get(format).await;
         return;
     }
 
@@ -453,7 +470,7 @@ async fn handle_get(json: bool, tickers: String) {
         .collect();
 
     if tickers.is_empty() {
-        if json {
+        if matches!(format, OutputFormat::Json) {
             print_no_tickers_json();
             std::process::exit(1);
         }
@@ -462,14 +479,14 @@ async fn handle_get(json: bool, tickers: String) {
     }
 
     let ticker_refs: Vec<&str> = tickers.iter().map(String::as_str).collect();
-    if !json {
+    if matches!(format, OutputFormat::Table) {
         println!("Fetching stock data for: {}", tickers.join(", "));
     }
 
     let results = fetch_stock_data(&ticker_refs).await;
     let (successful, failed) = collect_results(&tickers, results);
 
-    print_results(json, &successful, &failed);
+    print_results(format, &successful, &failed);
 
     if successful.is_empty() {
         std::process::exit(1);
@@ -522,8 +539,14 @@ async fn main() {
         tickers: String::new(),
     });
 
+    let format = if args.json {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Table
+    };
+
     match command {
-        Commands::Get { tickers } => handle_get(args.json, tickers).await,
+        Commands::Get { tickers } => handle_get(format, tickers).await,
         Commands::Add { symbol } => handle_add(&symbol),
         Commands::Del { symbol } => handle_del(&symbol),
     }
@@ -545,30 +568,27 @@ mod tests {
     }
 
     impl TempHome {
-        fn new() -> Self {
+        fn new() -> Result<Self, Box<dyn Error + Send + Sync>> {
             let guard = TEST_LOCK
                 .get_or_init(|| Mutex::new(()))
                 .lock()
-                .expect("lock tests");
+                .map_err(|error| format!("lock tests: {error}"))?;
 
             let prev_home = var_os("HOME");
             let home_path = {
-                let mut path = std::env::current_dir().expect("current dir");
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("time ok")
-                    .as_nanos();
+                let mut path = std::env::current_dir()?;
+                let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
                 path.push(format!("stocks-cli-test-{nanos}"));
-                fs::create_dir_all(&path).expect("temp home dir");
+                fs::create_dir_all(&path)?;
                 path
             };
             std::env::set_var("HOME", &home_path);
 
-            Self {
+            Ok(Self {
                 prev_home,
                 home_path,
                 _guard: guard,
-            }
+            })
         }
     }
 
@@ -578,7 +598,12 @@ mod tests {
                 Some(value) => std::env::set_var("HOME", value),
                 None => std::env::remove_var("HOME"),
             }
-            let _ = fs::remove_dir_all(&self.home_path);
+            if let Err(error) = fs::remove_dir_all(&self.home_path) {
+                eprintln!(
+                    "Failed to remove temp home {}: {error}",
+                    self.home_path.display()
+                );
+            }
         }
     }
 
@@ -589,32 +614,37 @@ mod tests {
     }
 
     #[test]
-    fn load_watchlist_with_missing_file_is_empty() {
-        let _home = TempHome::new();
-        let watchlist = load_watchlist().expect("load watchlist");
+    fn load_watchlist_with_missing_file_is_empty() -> Result<(), Box<dyn Error + Send + Sync>> {
+        let _home = TempHome::new()?;
+        let watchlist = load_watchlist()?;
         assert_eq!(watchlist.symbols, Vec::<String>::new());
+        Ok(())
     }
 
     #[test]
-    fn add_watchlist_is_case_insensitive_and_deduplicates() {
-        let _home = TempHome::new();
+    fn add_watchlist_is_case_insensitive_and_deduplicates(
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let _home = TempHome::new()?;
 
-        assert!(add_to_watchlist("avgo").expect("add avgo"));
-        assert!(!add_to_watchlist("AVGO").expect("add AVGO"));
+        assert!(add_to_watchlist("avgo")?);
+        assert!(!add_to_watchlist("AVGO")?);
 
-        let watchlist = load_watchlist().expect("load watchlist");
+        let watchlist = load_watchlist()?;
         assert_eq!(vec!["AVGO"], watchlist.symbols);
+        Ok(())
     }
 
     #[test]
-    fn del_watchlist_removes_symbol_case_insensitively() {
-        let _home = TempHome::new();
+    fn del_watchlist_removes_symbol_case_insensitively() -> Result<(), Box<dyn Error + Send + Sync>>
+    {
+        let _home = TempHome::new()?;
 
-        assert!(add_to_watchlist("avgo").expect("add avgo"));
-        assert!(remove_from_watchlist("AvGo").expect("remove avgo"));
+        assert!(add_to_watchlist("avgo")?);
+        assert!(remove_from_watchlist("AvGo")?);
 
-        let watchlist = load_watchlist().expect("load watchlist");
+        let watchlist = load_watchlist()?;
         assert_eq!(watchlist.symbols, Vec::<String>::new());
-        assert!(!remove_from_watchlist("avgo").expect("remove missing avgo"));
+        assert!(!remove_from_watchlist("avgo")?);
+        Ok(())
     }
 }
